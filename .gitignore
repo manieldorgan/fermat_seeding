@@ -2,3 +2,6 @@ __pychace__/
 .DS_Store
 figures/
 TODO.md
+dev.py
+helpers.py
+test.py

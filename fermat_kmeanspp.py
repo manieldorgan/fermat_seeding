@@ -35,10 +35,10 @@
 
 
 import os
+import time
 
 import matplotlib.pyplot as plt
 import numpy as np
-import pandas as pd
 from scipy import sparse as sp
 from scipy.sparse.csgraph import (
     connected_components,
@@ -49,8 +49,6 @@ from scipy.spatial.distance import cdist, pdist, squareform
 from sklearn import cluster, neighbors
 from sklearn.datasets import make_blobs, make_moons
 
-import helpers as hp
-
 points_per_clust = 500
 clust_centers = [
     (0, 0),
@@ -58,16 +56,14 @@ clust_centers = [
     (4.33, -2.5),
     (-4.33, -2.5),
 ]
-configs = [
-    ("unequal", 4),
-    ("unequal_noise", 4),
-    ("moons", 4),
-    ("moons", 2),
-]
-p_values = [1, 2, 4, 8, 16]
-metrics = ["euclidean", *p_values]
+sweep_datasets = ["unequal", "unequal_noise", "moons"]
+methods = ["random", "euclidean", 1, 2, 4, 8]
+budgets = [2, 4, 8, 16, 32]
+metrics = methods[1:]
+fig2_configs = [("unequal_noise", 4), ("moons", 2)]
 k_nn = 10
 seed = 0
+n_runs = 50
 
 
 def add_noise(
@@ -322,16 +318,33 @@ def distances_to_seeds(
     return cdist(X[seeds], X)
 
 
-def seed_points(metric, X, G, n_seeds, run):
-    """k-means++ seed indices for one run, in the given metric."""
-    if metric == "euclidean":
-        return cluster.kmeans_plusplus(X, n_seeds, random_state=run)[1]
+def fermat_seeds(G, n_seeds, run):
+    """Fermat k-means++ seed indices for one run."""
     return fermat_kmeanspp(G, n_seeds, np.random.default_rng(run))
+
+
+def euclidean_seeds(X, n_seeds, run):
+    """Euclidean k-means++ seed indices for one run."""
+    return cluster.kmeans_plusplus(X, n_seeds, random_state=run)[1]
 
 
 def random_seeds(n, n_seeds, run):
     """Uniformly random distinct seed indices for one run (the baseline)."""
     return np.random.default_rng([run, 1]).choice(n, n_seeds, replace=False)
+
+
+def get_seeds(method, X, G, k, run):
+    """
+    Returns seeds from 1 run of kmeans++ with the specified selection method.
+    """
+    if method == "random":
+        return random_seeds(len(X), k, run)
+    elif method == "euclidean":
+        return euclidean_seeds(X, k, run)
+    elif isinstance(method, int):
+        return fermat_seeds(G, k, run)
+    else:
+        raise ValueError(f"{method} is not a valid kmeans++ method.")
 
 
 def representation_cost(dist_to_seeds: np.ndarray) -> tuple[np.ndarray, float]:
@@ -388,125 +401,38 @@ def seed_accuracy(
     return float((predicted[clean] == y[clean]).mean())
 
 
-# TODO: Move most random dev diagostics to scratch file before adding sweep
 if __name__ == "__main__":
-    # DATASETS:
-    kinds = list(dict.fromkeys(kind for kind, _ in configs))
+    kinds = list(dict.fromkeys(sweep_datasets))
     datasets = {kind: make_dataset(kind, seed=seed) for kind in kinds}
 
-    hp.run_setup_checks(
-        datasets, centers=clust_centers, save_path="figures/datasets.png"
-    )
-    os.makedirs("data", exist_ok=True)
+    graphs = {}
     for kind, (X, y) in datasets.items():
-        np.savez(f"data/{kind}.npz", X=X, y=y)
+        G, _, _ = build_graph(X, k=k_nn)
+        graphs[kind] = {p: G.power(p) for p in methods if isinstance(p, int)}
 
-    # GRAPHS:
-    graphs, graph_info = {}, {}
+    # NOTE: assigning points to seeds uses Euclidean for now
+    results = {}
     for kind, (X, y) in datasets.items():
-        G, n_comp, n_added = build_graph(X, k=k_nn)
-        graph_info[kind] = {
-            "knn_components": n_comp,
-            "mst_edges_added": n_added,
-        }
-        graphs[kind] = {p: G.power(p) for p in p_values}
+        acc_arr = np.zeros((len(methods), len(budgets), n_runs))
+        costs_arr = acc_arr.copy()
+        noise_arr = acc_arr.copy()
 
-        n_after, _ = connected_components(G, directed=False)
-        print(
-            f"{kind}: kNN components = {n_comp}, MST edges added = {n_added}, "
-            f"components after = {n_after}, avg degree = {G.nnz / G.shape[0]:.1f}, "
-            f"symmetric = {(G != G.T).nnz == 0}"
-        )
+        for i, method in enumerate(methods):  # i
+            G = graphs[kind][method] if isinstance(method, int) else None
+            for j, k in enumerate(budgets):  # j
+                seed_arr = np.zeros((n_runs, k), dtype=np.int64)
+                for run in range(n_runs):  # r
+                    seeds = get_seeds(method, X, G, k, run)
+                    seed_arr[run] = seeds
+                    regions, costs_arr[i, j, run] = representation_cost(
+                        distances_to_seeds(seeds, X, G)
+                    )
+                    acc_arr[i, j, run] = seed_accuracy(regions, seeds, y)
+                    noise_arr[i, j, run] = (y[seeds] == -1).sum()
+                results[f"seeds_{kind}_{method}_k{k}"] = seed_arr
 
-    # SEED CHECKS (run 0, every metric):
-    for metric in metrics:
-        panels, seeds = {}, {}
-        for kind, n_seeds in configs:
-            X, y = datasets[kind]
-            G = None if metric == "euclidean" else graphs[kind][metric]
-            label = config_label(kind, n_seeds)
+        results[f"acc_{kind}"] = acc_arr
+        results[f"cost_{kind}"] = costs_arr
+        results[f"noise_{kind}"] = noise_arr
 
-            a = seed_points(metric, X, G, n_seeds, run=0)
-            b = seed_points(metric, X, G, n_seeds, run=0)
-            print(
-                f"{metric_label(metric)} {label}: reproducible = {np.array_equal(a, b)}"
-            )
-
-            panels[label] = datasets[kind]
-            seeds[label] = a
-
-        hp.run_setup_checks(
-            panels,
-            centers=clust_centers,
-            seeds=seeds,
-            title=f"Seeds, {metric_label(metric)}",
-            save_path=f"figures/seeds_{metric}.png",
-        )
-
-    # SCORING CHECKS (run 0, both methods, every metric):
-    all_ok = True
-    for kind, n_seeds in configs:
-        X, y = datasets[kind]
-        for metric in metrics:
-            G = None if metric == "euclidean" else graphs[kind][metric]
-            for method, s in [
-                ("kmeans++", seed_points(metric, X, G, n_seeds, run=0)),
-                ("random", random_seeds(len(X), n_seeds, run=0)),
-            ]:
-                D = distances_to_seeds(s, X=X, G=G)
-                regions, cost = representation_cost(D)
-                label = f"{config_label(kind, n_seeds)} | {metric_label(metric)} | {method}"
-                all_ok &= hp.check_scoring(label, D, s, regions, cost)
-
-    print("All scoring checks passed:", all_ok)
-
-    # DIAGNOSTIC: how often does each blob get seeded?
-    n_runs = 100
-    for kind in ["unequal", "unequal_noise"]:
-        X, y = datasets[kind]
-        print(
-            f"\n{kind}: fraction of {n_runs} runs with >= 1 seed in blobs 0-3, mean noise picks"
-        )
-        for metric in metrics:
-            G = None if metric == "euclidean" else graphs[kind][metric]
-            coverage, noise = hp.seed_coverage(
-                y, lambda r: seed_points(metric, X, G, 4, r), n_runs
-            )
-            print(
-                f"  {metric_label(metric):>9}: {np.round(coverage, 2)}  noise picks = {noise:.2f}"
-            )
-
-    print(
-        "\nlabel of the Fermat run-0 first seed (index 1871) on unequal_noise:",
-        datasets["unequal_noise"][1][1871],
-    )
-
-    # ACCURACY CHECKS:
-    # 1. Clean unequal, p = 2, run 0: one seed per blob, so about 100%
-    X, y = datasets["unequal"]
-    G = graphs["unequal"][2]
-    s = seed_points(2, X, G, 4, run=0)
-    regions, _ = representation_cost(distances_to_seeds(s, G=G))
-    acc = seed_accuracy(regions, s, y)
-    print(
-        f"unequal, p = 2, run 0: seeds per blob = {np.bincount(y[s], minlength=4)}, "
-        f"accuracy = {acc:.3f} (expect ~1)"
-    )
-
-    # 2. All seeds on noise points: every region gets label -1, so exactly 0%
-    X, y = datasets["unequal_noise"]
-    s = np.flatnonzero(y == -1)[:4]
-    regions, _ = representation_cost(distances_to_seeds(s, X=X))
-    acc = seed_accuracy(regions, s, y)
-    print(f"all-noise seeds: accuracy = {acc:.3f} (expect 0)")
-    assert acc == 0.0
-
-    # 3. Moons (k=2), Euclidean, run 0: if both seeds land in one moon, exactly 50%
-    X, y = datasets["moons"]
-    s = seed_points("euclidean", X, None, 2, run=0)
-    regions, _ = representation_cost(distances_to_seeds(s, X=X))
-    acc = seed_accuracy(regions, s, y)
-    print(
-        f"moons (k=2), Euclidean, run 0: seeds per moon = {np.bincount(y[s], minlength=2)}, "
-        f"accuracy = {acc:.3f}"
-    )
+    np.savez("results/sweep.npz", **results)
