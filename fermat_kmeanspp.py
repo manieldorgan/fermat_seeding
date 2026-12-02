@@ -164,10 +164,11 @@ def make_dataset(
 
 
 def build_graph(
-    X: np.ndarray, k: int = 10, mutual: bool = True
+    X: np.ndarray, k: int = 10, mutual: bool = False
 ) -> tuple[sp.csr_array, int, int]:
     """Build a connected, symmetric graph: kNN graph union Euclidean MST.
 
+    Description needs updating. Old Description:
     The kNN graph keeps the graph local and sparse; the minimum spanning
     tree of the complete Euclidean graph guarantees connectivity by adding
     the shortest edges needed to join any disconnected pieces.
@@ -185,26 +186,27 @@ def build_graph(
         Symmetric adjacency matrix whose stored entries are Euclidean
         distances. Raising the entries to the power p gives the Fermat
         cost graph.
-    n_components : int
+    n_comp : int
         Number of connected components of the kNN graph alone.
     n_added : int
         Number of edges the MST contributed that the kNN graph lacked.
     """
-    # kNN graph, symmetrized by keeping an edge if either point is a neighbor of the other
     knn = sp.csr_array(neighbors.kneighbors_graph(X, k, mode="distance"))
     knn = knn.minimum(knn.T) if mutual else knn.maximum(knn.T)
 
-    n_components, _ = connected_components(knn, directed=False)
+    n_comp, labels = connected_components(knn, directed=False)
+    mst = minimum_spanning_tree(squareform(pdist(X))).tocoo()
+    rows, cols, lengths = mst.row, mst.col, mst.data
+    cross = labels[rows] != labels[cols]
 
-    # MST of euclidean graph, also symmetrized
-    mst = sp.csr_array(minimum_spanning_tree(squareform(pdist(X))))
-    mst = mst.maximum(mst.T)
+    bridges = sp.csr_array(
+        (lengths[cross], (rows[cross], cols[cross])), shape=knn.shape
+    )
+    bridges = bridges.maximum(bridges.T)
+    G = knn.maximum(bridges)
+    n_added = int(cross.sum())
 
-    G = knn.maximum(mst)
-    n_added = (G.nnz - knn.nnz) // 2  # Undirected edges are stored twice
-    # ^^^ counts ALL mst edges missing, not just bridges between clusters
-
-    return G, n_components, n_added
+    return G, n_comp, n_added
 
 
 def fermat_kmeanspp(
