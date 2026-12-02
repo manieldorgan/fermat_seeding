@@ -33,11 +33,6 @@
 # OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-
-import os
-import time
-
-import matplotlib.pyplot as plt
 import numpy as np
 from scipy import sparse as sp
 from scipy.sparse.csgraph import (
@@ -56,14 +51,8 @@ clust_centers = [
     (4.33, -2.5),
     (-4.33, -2.5),
 ]
-sweep_datasets = ["unequal", "unequal_noise", "moons"]
-methods = ["random", "euclidean", 1, 2, 4, 8]
-budgets = [2, 4, 8, 16, 32]
-metrics = methods[1:]
+
 fig2_configs = [("unequal_noise", 4), ("moons", 2)]
-k_nn = 10
-seed = 0
-n_runs = 50
 
 
 def add_noise(
@@ -174,7 +163,9 @@ def make_dataset(
     return X, y
 
 
-def build_graph(X: np.ndarray, k: int = 10) -> tuple[sp.csr_array, int, int]:
+def build_graph(
+    X: np.ndarray, k: int = 10, mutual: bool = True
+) -> tuple[sp.csr_array, int, int]:
     """Build a connected, symmetric graph: kNN graph union Euclidean MST.
 
     The kNN graph keeps the graph local and sparse; the minimum spanning
@@ -201,7 +192,8 @@ def build_graph(X: np.ndarray, k: int = 10) -> tuple[sp.csr_array, int, int]:
     """
     # kNN graph, symmetrized by keeping an edge if either point is a neighbor of the other
     knn = sp.csr_array(neighbors.kneighbors_graph(X, k, mode="distance"))
-    knn = knn.maximum(knn.T)
+    knn = knn.minimum(knn.T) if mutual else knn.maximum(knn.T)
+
     n_components, _ = connected_components(knn, directed=False)
 
     # MST of euclidean graph, also symmetrized
@@ -302,11 +294,6 @@ def config_label(kind, n_seeds):
     return f"{kind} (k={n_seeds})"
 
 
-def metric_label(metric):
-    """Display name for a metric: "Euclidean" or "p = <p>"."""
-    return "Euclidean" if metric == "euclidean" else f"p = {metric}"
-
-
 def distances_to_seeds(
     seeds: np.ndarray,
     X: np.ndarray | None = None,
@@ -399,40 +386,3 @@ def seed_accuracy(
     predicted = y[seeds][regions]  # (n,): label of each point's nearest seed
     clean = y != -1
     return float((predicted[clean] == y[clean]).mean())
-
-
-if __name__ == "__main__":
-    kinds = list(dict.fromkeys(sweep_datasets))
-    datasets = {kind: make_dataset(kind, seed=seed) for kind in kinds}
-
-    graphs = {}
-    for kind, (X, y) in datasets.items():
-        G, _, _ = build_graph(X, k=k_nn)
-        graphs[kind] = {p: G.power(p) for p in methods if isinstance(p, int)}
-
-    # NOTE: assigning points to seeds uses Euclidean for now
-    results = {}
-    for kind, (X, y) in datasets.items():
-        acc_arr = np.zeros((len(methods), len(budgets), n_runs))
-        costs_arr = acc_arr.copy()
-        noise_arr = acc_arr.copy()
-
-        for i, method in enumerate(methods):  # i
-            G = graphs[kind][method] if isinstance(method, int) else None
-            for j, k in enumerate(budgets):  # j
-                seed_arr = np.zeros((n_runs, k), dtype=np.int64)
-                for run in range(n_runs):  # r
-                    seeds = get_seeds(method, X, G, k, run)
-                    seed_arr[run] = seeds
-                    regions, costs_arr[i, j, run] = representation_cost(
-                        distances_to_seeds(seeds, X, G)
-                    )
-                    acc_arr[i, j, run] = seed_accuracy(regions, seeds, y)
-                    noise_arr[i, j, run] = (y[seeds] == -1).sum()
-                results[f"seeds_{kind}_{method}_k{k}"] = seed_arr
-
-        results[f"acc_{kind}"] = acc_arr
-        results[f"cost_{kind}"] = costs_arr
-        results[f"noise_{kind}"] = noise_arr
-
-    np.savez("results/sweep.npz", **results)
